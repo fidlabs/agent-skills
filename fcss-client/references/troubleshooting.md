@@ -28,8 +28,16 @@ commands or modify the scripts.
 | `manifest URL must answer HTTP 200 directly, without redirects` | The public URL redirects (e.g. http→https, a CDN rule) or isn't public yet. The tooling fetches manifests with redirects disabled | Use the final URL as `--public-base-url`, or fix the bucket/CDN so the manifest answers 200 directly |
 | `Manifest URL resolves to a disallowed IP address` | The tooling refuses manifest hosts that resolve to private, loopback, or reserved addresses (SSRF guard) | Serve the manifest from a public host. Local test setups are not supported by this skill |
 | `a different manifest is already published at ...` from the prep script | Re-ran prep with changed data under an existing `dataset_name` | Use a new `dataset_name`. Deals may already reference the published bytes |
-| `execute` stops with `two live copies are held by the same SP organization` | Two deals reference the same manifest URL but were proposed against different manifest bytes (the URL's content changed between proposals), so the registry treated them as different datasets | Stop. Review with `status`; the client decides with the market operator what to do with the duplicate |
-| `make-allocations` fails with `Some allocations claimed but deal still in ACCEPTED state` | Re-ran after the SP already started claiming, before DataCap posting was finished | Don't retry blindly. Check `status`; if DataCap posting is incomplete, contact the market operator |
+| `execute` stops with `two live copies are held by the same SP organization` | Two deals reference the same manifest URL but were proposed against different manifests (the URL's content changed between proposals, so the on-chain manifest hash — the piece-set commitment — differs), and the registry treated them as different datasets | Stop. Review with `status`; the client decides with the market operator what to do with the duplicate |
+| `submit-ddo` fails finding or reaching the SP's Curio, or in its preflight | `submit-ddo` discovers the SP's Curio Market 2.0 endpoint from the miner's on-chain multiaddrs and preflights it for the data source used (offline, or HTTP with `--source-url`). The SP's Curio isn't advertised or reachable, or doesn't support an HTTP data source | Nothing was submitted for that copy. Retry later; with `--source-url`, re-run `execute` without it. If it persists, the client raises it with the SP / market operator |
+| `submit-ddo`: `DDO deal ... already exists in Curio but failed: ...` | That piece's DDO deal failed on the SP's side. The identifier is deterministic, so re-running never resubmits it (a known upstream limitation) | Don't loop `execute`. Give the client the error for the SP / market operator |
+| `status` shows `Curio DDO status: unavailable (...)` | The SP's Curio didn't answer the status query | Informational only. Check again later; the on-chain evidence line is authoritative |
+| Prep stops with `fileSize ... implies pieceSize ..., manifest says ...` | The tooling's `submit-ddo` requires each piece's `pieceSize` to be exactly the padded size its `fileSize` implies. The Singularity image the prep script uses (the moving `singularity:main` tag) satisfies this today, even for tiny datasets (it pads the CAR file itself up to 1 MiB), so seeing this means a different Singularity version or a changed manifest | Don't propose deals for this manifest. Raise it with the PoRep Market maintainers |
+| Prep dies right at the first upload with `gcs_mount[@]: unbound variable` | A bug in v0.2.0 of the prep script under macOS's default bash 3.2: an empty array under `set -u` aborted every non-GCS upload | Fixed in v0.3.0. If you see it, you're on a stale copy |
+| `quote`/`execute` refuse: `the market's evidence adapter is ..., but this script is written and verified for SECTOR_PLACEMENT only` | The market's global evidence adapter changed (`client info` shows it) | Stop. The skill needs updating for the new setup; don't run the tooling by hand around it |
+| `quote`/`execute` refuse: `live copies of this manifest were created under a different evidence adapter` | An existing copy was proposed under the older DataCap adapter, so it committed to a different manifest hash. The registry excludes organizations per (client, manifest hash), so a new copy could land with that copy's organization and the two would not be independent | Nothing was proposed. Decide with the market operator; don't propose by hand |
+| `execute` refuses: `deal N was created under a different evidence adapter` | An older copy of this manifest was proposed under the DataCap adapter, which the pinned tooling can no longer complete (`make-allocations` was removed upstream) | Stop; review with `status` and the market operator |
+| An SP reports aria2c failing on `--claim-allocations` | Old DataCap-era instructions; the option was removed, and `sp onboard-data` passes unknown options through to aria2c | Drop the option: `sp onboard-data <deal> --output-dir <dir> --port 443` |
 | Internal error `Precision lost: ... has remainder` when proposing | The max price per TiB isn't representable per 32 GiB sector in the token's smallest units (more likely with 6-decimal tokens), or float rounding of an unusual decimal | Use a simpler price, e.g. `4` or `4.5` |
 | A tooling command prints `Please run the command again to use the updated version` and exits 0 | The tooling's self-update prompt was answered "yes" | `propose-filecoin-deal.sh` sets `SKIP_SELF_UPDATE=true` and pins a commit, so this shouldn't happen through it. If you ran the tooling by hand, re-run the command, then re-run `setup` to return to the pinned commit |
 | Tooling errors about `POREP_MARKET_VIEW_HELPER` or contract addresses when run by hand | `.env` was created from an older `.env.mainnet` (by an earlier version of this skill) | `propose-filecoin-deal.sh` exports the pinned contract addresses itself. When running the tooling by hand, copy those three values from `.env.mainnet` into `.env` |
@@ -88,7 +96,8 @@ serving exactly what the deal committed to.
 ## `filecoin-porep-market-tooling`-specific notes
 
 Verified against the commit pinned in `propose-filecoin-deal.sh`
-(`TOOLING_REF`) and PoRep Market contracts v2.0.2.
+(`TOOLING_REF`, b2d81e1 from 2026-11-09) and PoRep Market contracts v2.1.0
+(SPRegistry matching unchanged since v2.0.2).
 
 - **Deals are matched, not accepted.** `client propose-deal` sends a request
   (manifest hash and URL, size, SLA thresholds, max price, token, duration,
@@ -101,8 +110,11 @@ Verified against the commit pinned in `propose-filecoin-deal.sh`
   organizations already hold a deal for a given client and manifest hash and
   skips them when matching. That's what makes the second proposal land with
   a different, independent organization. It is keyed on the manifest
-  *hash*: change the manifest bytes and the registry treats it as a new
-  dataset.
+  *hash*: under `SECTOR_PLACEMENT` that is a commitment to the manifest's
+  piece set (under the older DataCap adapter it was a hash of the exact
+  bytes). Change the pieces and the registry treats it as a new dataset.
+  Repair deals use the same manifest (with a `#fcss-repair-of=<deal>` URL
+  fragment), so they are matched to yet another organization.
 - **The upstream tool calls the payment token "USDC"** (`USDC_TOKEN`,
   `USDCToken`, help texts). The configured mainnet address is USDFC. The
   registry also allows axlUSDC; see [wallet-setup.md](wallet-setup.md).
@@ -122,20 +134,30 @@ Verified against the commit pinned in `propose-filecoin-deal.sh`
   reserved first, which is why `quote` also evaluates offers itself.
 - **`propose-deal` prints the new deal ID**; `client get-deals` lists deals
   without their manifest URL, so `propose-filecoin-deal.sh` matches copies by
-  reading each deal with `client get-deal` (`data.manifest_location`).
+  reading each deal with `client get-deal` (`data.manifest_location`,
+  ignoring a `#fcss-repair-of=` fragment). Deals still go straight to
+  `ACCEPTED` in contracts v2.1.0; the tooling's `PROPOSED` handling (in
+  `client repair`) is defensive.
 - **`init-deal` deposits money.** Besides the validator and payment rail, it
   deposits the first month for that deal into FilecoinPay and approves the
   validator as operator. It checks the wallet balance before sending
   anything.
-- **`make-allocations` only applies to DataCap deals** (evidence type
-  `VERIF_REG_CLAIMS`, the current mainnet global adapter — see `client
-  info`). Under `SECTOR_PLACEMENT` there are no allocations; the SP proves
-  placement when sealing. Allocations expire about 30 days after they're
-  made.
+- **Mainnet uses `SECTOR_PLACEMENT` evidence** (`client info` shows
+  `EVIDENCE_ADAPTER=... (SECTOR_PLACEMENT)`; it was `VERIF_REG_CLAIMS`,
+  DataCap, until late 2026). There are no allocations: `client submit-ddo`
+  sends every piece to the SP's Curio as a DDO deal with a FIP-0109
+  placement notification, and the deal activates once the evidence adapter
+  has accepted every piece. `make-allocations` and `sp claim-allocations`
+  were removed upstream. `submit-ddo` is an off-chain call signed by the
+  client wallet (private key or Lotus), not a transaction; under
+  `DRY_RUN=true` it only prints what it would submit.
+- **The rail's payment rate is set only when the deal activates.** While a
+  deal is `ACCEPTED` nothing is locked, so `deposit-for-deals <id>` right
+  after `init-deal` normally finds the first month already covered.
 - **`deposit-for-deals` is wallet-wide.** Without a deal ID it covers every
   ready deal of the wallet; with one it still nets against the whole
-  FilecoinPay account balance. `propose-filecoin-deal.sh fund` uses the
-  wallet-wide form so two deals aren't under-funded.
+  FilecoinPay account balance (funds minus lockup). `propose-filecoin-deal.sh
+  fund` uses the wallet-wide form so two deals aren't under-funded.
 - **The tooling self-updates** from its tracking branch unless
   `SKIP_SELF_UPDATE=true`, and with piped "yes" an update exits 0 without
   running the command. The pinned, detached checkout plus that variable

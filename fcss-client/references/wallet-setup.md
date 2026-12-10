@@ -13,11 +13,16 @@ entirely the client's decision, made by the client, on their own machine.
   or a standard `0x` EVM address, and must already exist on-chain (have
   received something) before it can send transactions.
 - **FIL**, to pay gas for every transaction (proposing, `init-deal`,
-  DataCap allocation batches, deposits).
+  deposits). `submit-ddo` is signed by the wallet too, but it is an
+  off-chain message to the SP's Curio and costs no gas.
 - **USDFC** — Secured Finance's FIL-collateralized, USD-pegged,
   Filecoin-native stablecoin — to pay for storage. `init-deal` deposits the
   **first month of each copy** up front; later months are deposited with
   `propose-filecoin-deal.sh fund`.
+
+Keep the default USDFC unless there's a strong reason not to: repairs
+(re-onboarding a copy from another SP if one fails) only work for deals
+paid in USDFC.
 
 Use a wallet dedicated to FCSS, not one holding unrelated funds. `fund`
 covers every deal of the wallet that is ready for deposit, so a dedicated

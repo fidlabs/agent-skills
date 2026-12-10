@@ -423,6 +423,29 @@ VALIDATION=$(echo "$RESULT" | jq -r --argjson min_dag "$MINIMUM_DAG_PIECE_SIZE_B
 
 [ "$VALIDATION" = "ok" ] || { docker compose logs singularity-api; die "manifest failed PoRep Market schema validation: $VALIDATION"; }
 
+# One more rule, from the tooling's `client submit-ddo` (and the CIDv2 piece
+# names `sp onboard-data` writes): every piece's pieceSize must be exactly the
+# padded size its fileSize implies, i.e. the next power of two of
+# ceil(fileSize * 128 / 127), minimum 32 bytes. The Singularity build this
+# script runs satisfies it, even for tiny datasets (it pads the CAR file
+# itself up to its 1 MiB minimum piece size; verified with a two-file
+# dataset). This is a safety net: fail here, before anything is uploaded,
+# rather than after two deals have been proposed and paid for.
+SIZE_MISMATCHES=$(echo "$RESULT" | python3 -c '
+import json, sys
+for p in json.load(sys.stdin)[0]["pieces"]:
+    file_size, piece_size = int(p["fileSize"]), int(p["pieceSize"])
+    fr32 = -(-file_size * 128 // 127)
+    implied = 32 if fr32 <= 32 else 1 << (fr32 - 1).bit_length()
+    if implied != piece_size:
+        print("  %s piece %s: fileSize %d implies pieceSize %d, manifest says %d"
+              % (p["pieceType"], p["pieceCid"], file_size, implied, piece_size))
+')
+if [ -n "$SIZE_MISMATCHES" ]; then
+  echo "$SIZE_MISMATCHES" >&2
+  die "the manifest is valid, but the PoRep Market tooling's submit-ddo step would refuse it: a piece's pieceSize is not the padded size its fileSize implies (see above). The Singularity version in use pads pieces differently from what the tooling expects. Do not propose deals for this manifest; raise it with the PoRep Market maintainers."
+fi
+
 DATA_PIECE_COUNT=$(echo "$RESULT" | jq '[.[0].pieces[] | select(.pieceType=="data")] | length')
 echo "Valid manifest: $DATA_PIECE_COUNT data piece(s) + 1 dag piece."
 
@@ -451,12 +474,14 @@ esac
 
 rclone_upload() {
   local local_file="$1" remote_key="$2"
+  # ${arr[@]+...}: bash 3.2 (macOS default) treats an empty array as unbound
+  # under `set -u`, which used to abort every non-GCS upload.
   local gcs_mount=()
   [ "$STORAGE_PROVIDER" = "gcs" ] && gcs_mount=(-v "$(cd "$(dirname "$GCS_SERVICE_ACCOUNT_JSON")" && pwd)/$(basename "$GCS_SERVICE_ACCOUNT_JSON"):/creds/sa.json:ro")
 
   docker run --rm \
     -v "$(cd "$(dirname "$local_file")" && pwd)/$(basename "$local_file"):/upload/$(basename "$local_file"):ro" \
-    "${gcs_mount[@]}" \
+    ${gcs_mount[@]+"${gcs_mount[@]}"} \
     rclone/rclone:latest \
     copyto "/upload/$(basename "$local_file")" "${RCLONE_REMOTE}/${remote_key}" >/dev/null
 }
@@ -508,11 +533,14 @@ echo "$RESULT" | jq '.' > "$MANIFEST_FILE"
 
 MANIFEST_URL="${PUBLIC_BASE_URL}/${DATASET_NAME}/manifest.json"
 
-# A deal commits on-chain to a hash of the exact manifest bytes at its URL,
-# and the client cannot repoint it (only the market admin can, and only
-# before the SP submits evidence). Overwriting a published manifest with
-# different bytes would leave any deal already proposed against it pointing
-# at data that no longer matches. Re-uploading identical bytes is harmless.
+# A deal commits on-chain to its manifest URL and to a hash of the manifest
+# (a commitment to its piece set under today's SECTOR_PLACEMENT evidence
+# adapter; a hash of the exact bytes under the older DataCap adapter), and
+# the client cannot repoint it (only the market admin can, and only before
+# the SP submits evidence). Overwriting a published manifest with different
+# content could leave a deal already proposed against it pointing at data
+# that no longer matches, so any difference is refused. Re-uploading
+# identical bytes is harmless.
 PUBLISHED_FILE=$(mktemp)
 published_code=$(curl -s -o "$PUBLISHED_FILE" -w '%{http_code}' --max-time 30 "$MANIFEST_URL" || true)
 if [ "$published_code" = "200" ]; then
@@ -536,9 +564,11 @@ manifest_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$MANIFEST_
 echo
 echo "MANIFEST_URL=${MANIFEST_URL}"
 echo
-echo "IMPORTANT: storage providers must pass --port 443 to \`sp onboard-data\`."
-echo "Public buckets serve HTTPS on 443, and onboard-data always appends a"
-echo "port (default 7777), even when --host is given."
+echo "IMPORTANT: storage providers that download with \`sp onboard-data\` must"
+echo "pass --port 443. Public buckets serve HTTPS on 443, and onboard-data always"
+echo "appends a port (default 7777), even when --host is given. (Not needed if"
+echo "deals are completed with --source-url ${PUBLIC_BASE_URL}, where each SP's"
+echo "Curio downloads the pieces itself.)"
 echo
 echo "This data now lives in your own bucket, not on this machine. You can"
 echo "close this laptop, shut down Docker, whatever you like — the manifest"
