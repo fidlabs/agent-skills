@@ -1,7 +1,7 @@
 ---
 name: fcss-client
-description: Use when a client wants to store or archive data via the Filecoin Cold Storage Service (FCSS) / PoRep Market — preparing a raw dataset into Singularity CAR files, uploading pieces and a manifest to client-owned cloud storage (S3, Cloudflare R2, GCS, or any S3-compatible bucket), then proposing and completing TWO independent PoRep Market storage deals (two copies, two different storage-provider organizations) via filecoin-porep-market-tooling. Reach for this whenever the user wants to actually store data through FCSS or the PoRep Market, even if they don't name the tools. Triggers on "archive to Filecoin", "Filecoin cold storage", "FCSS", "PoRep Market", "store my data on Filecoin", "onboard to Filecoin", "propose a deal", "Singularity", "prepare a dataset for Filecoin", "porep-market-tooling", "submit DDO", "manifest URL". Client-side only — it never runs storage-provider commands (sp onboard-data, sealing); it hands the SPs what they need and tracks their progress. All PoRep Market operations here run on Filecoin MAINNET — there is no testnet deployment today — so proposing and depositing spend real FIL and USDFC. Assumes nothing is pre-installed except Docker, git, python3, curl, and jq; Singularity, the tooling CLI, and rclone are all bootstrapped automatically.
-version: 0.3.0
+description: Use when a client wants to store data on Filecoin via the Filecoin Cold Storage Service (FCSS) / PoRep Market — preparing a dataset into Singularity CAR files, uploading them to the client's own bucket (S3, R2, GCS, S3-compatible), then proposing and completing TWO independent PoRep Market deals (two copies, two SP organizations) with filecoin-porep-market-tooling; also for repairing a copy whose storage provider lost the data, by re-onboarding it from another SP. Use even if the tools aren't named. Triggers on "archive to Filecoin", "Filecoin cold storage", "FCSS", "PoRep Market", "store my data on Filecoin", "onboard to Filecoin", "prepare a dataset for Filecoin", "propose a deal", "Singularity", "porep-market-tooling", "submit DDO", "manifest URL", "repair my copy", "SP lost my data", "client repair". Client-side only — never runs storage-provider commands. Runs on Filecoin MAINNET (no testnet), so proposing and depositing spend real FIL and USDFC. Needs only Docker, git, python3, curl, jq.
+version: 0.4.0
 license: Apache-2.0
 ---
 
@@ -28,7 +28,7 @@ This skill has two bundled scripts, used in sequence:
 | Script | Does | Touches money? |
 |---|---|---|
 | [`prepare-filecoin-dataset.sh`](prepare-filecoin-dataset.sh) | Packages raw data into CAR files, uploads them to the client's own bucket, prints a manifest URL | No |
-| [`propose-filecoin-deal.sh`](propose-filecoin-deal.sh) | Quotes, proposes, and completes the client side of two deals for that manifest; tracks them; tops up payment | **Yes — real FIL/USDFC** |
+| [`propose-filecoin-deal.sh`](propose-filecoin-deal.sh) | Quotes, proposes, and completes the client side of two deals for that manifest; tracks them; tops up payment; repairs a failed copy | **Yes — real FIL/USDFC** |
 
 **Before running either for the first time in a session, run it with no
 arguments** — both print full usage and every flag. If anything below ever
@@ -384,19 +384,47 @@ finds the copies that already exist and finishes only what is missing.
 
 **When a copy fails** (its SP stops storing the data, or the deal ends
 early): don't improvise. If a copy's deal has *ended* and the bucket still
-serves the data, re-running `execute` proposes a fresh copy from the bucket
-(after a new `quote` and approval). If the SP lost the data while the deal
-is still live, or the bucket is gone, the fix is a **repair**: a new deal
-with another SP that fetches the data from the remaining healthy copy. The
-PoRep Market tooling's `client repair <deal-id>` does this; repairs need
-PUBLIC deals paid in USDFC. Bring the client to the market operator if in
-doubt.
+serves the data, re-running `quote` + `execute` proposes a fresh copy from
+the bucket. If the SP lost the data while the deal is still live, or the
+bucket is gone, it's a **repair** — see **Phase 3** below.
 
 **Re-running prep for the same dataset** reuses the existing local Docker
 stack, storages, and preparation. An identical manifest is left as is; a
 different one is refused. Changing `source_dir`/`output_dir` for an
 already-prepared `dataset_name` also fails with a clear error — use a new
 `dataset_name`.
+
+## Phase 3 — Repair a failed copy
+
+A repair replaces a copy whose SP stopped storing the data: a new deal,
+matched by the market as usual, gets the dataset from a **healthy SP** that
+still serves it. Full detail: [references/repair.md](references/repair.md).
+
+```bash
+./propose-filecoin-deal.sh repair-quote   --deal <failed-deal-id>
+./propose-filecoin-deal.sh repair-execute --deal <failed-deal-id> \
+  --source-url <source repair-quote printed> --max-retrieval-usdfc <cost it printed>
+```
+
+- **Only PUBLIC deals paid in USDFC** can be repaired today, and not next
+  to deals made under the older DataCap evidence adapter. `repair-quote`
+  refuses anything else, with the reason — take those to the market
+  operator.
+- **Needs `retrieval-client`** (large-paid-retrievals), even to quote.
+  `repair-quote` prints how to build it (Go). Ask the client before
+  installing anything.
+- **`repair-quote` is read-only**: it finds and quotes the healthy source
+  and dry-runs the new deal. Relay the source, the one-off retrieval cost
+  (0 = free) and the new deal's monthly cost, and say plainly that a paid
+  retrieval deposit is **not refundable** except by the SP.
+- **`repair-execute` needs its own explicit approval.** It pins the
+  approved source and stops if the cost rose. Run it in the background; it
+  is resumable — re-run the same command after any failure or if the new SP
+  hadn't accepted yet.
+- The new SP's part: nothing for a free source (its Curio downloads from
+  the healthy SP); for a paid one it runs `sp onboard-data <deal>
+  --downloader lpr --payee-key-file <file>` itself. Never run it for them.
+- `status` lists the repair deal as "repair of deal N"; `fund` covers it.
 
 ## Security & Agent Safety
 
@@ -407,7 +435,13 @@ already-prepared `dataset_name` also fails with a clear error — use a new
   and again before each `fund`. Never chain `quote` → `execute`
   autonomously.
 - **Always ask public vs private.** It decides who can retrieve the client's
-  data and can't be changed on an existing deal.
+  data, can't be changed on an existing deal, and decides whether a copy can
+  ever be repaired.
+- **Repairs move non-refundable money.** Show `repair-quote` and get explicit
+  approval before `repair-execute`; never chain them. Never pass the
+  tooling's override flags (`--repair-deal`, `--allow-unverified-history`,
+  `--allow-repeat-deposit`) or run `client repair` by hand — when the
+  script refuses, that goes to the market operator.
 - **Never generate, choose, ask for, or display a private key.** Wallet
   custody is entirely the client's decision. Never read, print, or edit the
   tooling's `.env`.
@@ -436,6 +470,9 @@ Full detail, including exact error text, is in
 | `submit-ddo` can't find or reach the SP's Curio, or the preflight fails | SP's Curio Market endpoint not advertised/reachable, or (with `--source-url`) no HTTP data source support — retry later, or re-run without `--source-url` |
 | `submit-ddo`: `already exists in Curio but failed` | That piece failed on the SP's side; re-running won't resubmit it — escalate to the SP / market operator |
 | Prep stops: `fileSize ... implies pieceSize ...` | Singularity padded a piece differently from what the tooling's `submit-ddo` expects — don't propose; raise with the maintainers |
+| `repair-quote` refuses with reasons | Deal is private / not USDFC / DataCap-era, or ambiguous pending deals exist — operator decision, see references/repair.md |
+| `repair-execute`: `the source now quotes ... above the approved ...` | The healthy SP's price rose — re-quote and get a new approval |
+| `repair-quote`/`repair-execute` die: `retrieval-client ... was not found` | Build it (needs Go — ask first), see references/repair.md |
 | Script refuses: `live copies ... created under a different evidence adapter` | An older DataCap-era copy exists; a new copy might land with the same organization — escalate to the operator |
 | Script refuses: `evidence adapter is ..., but this script is ... verified for SECTOR_PLACEMENT only` | The market switched evidence adapters; the skill needs updating — don't work around it |
 | `manifest URL must answer HTTP 200 directly` | Public URL redirects, or isn't public yet |
@@ -454,3 +491,5 @@ Full detail, including exact error text, is in
 - [references/storage-backend-setup.md](references/storage-backend-setup.md)
 - [references/wallet-setup.md](references/wallet-setup.md)
 - [references/sp-handoff.md](references/sp-handoff.md)
+- [references/repair.md](references/repair.md)
+- [large-paid-retrievals](https://github.com/fidlabs/large-paid-retrievals) — `retrieval-client`, used by repairs

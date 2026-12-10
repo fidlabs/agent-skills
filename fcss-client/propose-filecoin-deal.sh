@@ -53,6 +53,8 @@ Usage:
   ./propose-filecoin-deal.sh execute <deal flags>
   ./propose-filecoin-deal.sh status  --manifest-url <url>
   ./propose-filecoin-deal.sh fund    --manifest-url <url> (--months <n> | --whole-deal)
+  ./propose-filecoin-deal.sh repair-quote   --deal <id> [repair flags]
+  ./propose-filecoin-deal.sh repair-execute --deal <id> --source-url <url> --max-retrieval-usdfc <n> [repair flags]
 
 Modes:
   setup     Clone the pinned tooling, install dependencies, check that a
@@ -73,6 +75,34 @@ Modes:
   fund      Deposits enough into FilecoinPay to cover <n> months (or the
             whole deal) for ALL of this wallet's deals that are ready for
             deposit. Moves real money; needs its own explicit go-ahead.
+
+  repair-quote
+            Read-only. For a copy whose SP lost the data: checks the deal
+            can be repaired through this skill (PUBLIC, USDFC, no ambiguous
+            pending deals), then dry-runs the tooling's `client repair`:
+            finds a healthy SP still serving the dataset, quotes the
+            one-off retrieval cost, and simulates proposing a new deal with
+            the old deal's terms. Needs large-paid-retrievals'
+            retrieval-client. Prints the exact repair-execute command.
+  repair-execute
+            Runs `client repair` for real: proposes the repair deal (marked
+            on-chain as the repair of --deal), waits for the new SP to
+            accept, pays the one-off retrieval cost (non-refundable) if the
+            source charges, then init-deal, submit-ddo, deposit-for-deals.
+            Pins the approved source and stops if its quote rose above
+            --max-retrieval-usdfc. Resumable. Needs its own explicit
+            go-ahead after repair-quote.
+
+Repair flags:
+  --deal <id>                          The deal being repaired (the failed copy).
+  --source-url <url>                   repair-execute: the healthy source repair-quote
+                                         printed (required). repair-quote: optional,
+                                         quote this source instead of discovering one.
+  --max-retrieval-usdfc <dec>          repair-execute only: the retrieval cost the client
+                                         approved (required; 0 for a free source).
+  --price-per-tib-per-month <dec>      Optional. Override the old deal's price, when it
+                                         can't be reused exactly (the tooling says so).
+  --duration-months <n>                Optional. Override the old deal's duration.
 
 Deal flags (quote / execute):
   --manifest-url <url>                 MANIFEST_URL from prepare-filecoin-dataset.sh.
@@ -275,6 +305,13 @@ EOF
 
   echo "==> Verifying the wallet resolves to a usable address"
   cli_read client info --test-keys
+
+  # Only repairs need it; report, never install.
+  if { [ -n "${RETRIEVAL_CLIENT_PATH:-}" ] && [ -x "$RETRIEVAL_CLIENT_PATH" ]; } || command -v retrieval-client >/dev/null 2>&1; then
+    echo "==> retrieval-client found: repairs (repair-quote / repair-execute) are available"
+  else
+    echo "==> retrieval-client not found: fine for onboarding; only repairs need it (repair-quote explains how to build it)"
+  fi
 }
 
 ensure_setup() {
@@ -390,7 +427,7 @@ check_manifest_url() {
 # `client repair` proposes the same manifest URL with the fragment
 # "#fcss-repair-of=<deal-id>" (a fragment is never sent to the server).
 # Repair deals count as copies (the market treats them as the same dataset),
-# but `execute` never completes them: `client repair` does.
+# but `execute` never completes them: `repair-execute` does.
 # The tooling stores no state locally, and neither does this script: the
 # chain is the only record of which copies exist.
 list_live_copies() {
@@ -636,7 +673,7 @@ if symbol != "USDFC":
     not_repairable.append(f"the payment token is {symbol}, not USDFC")
 if not_repairable:
     print(f"NOTE: these copies could not be repaired from another SP if one fails ({'; '.join(not_repairable)}).")
-    print("  Repairs (the tooling's `client repair`) currently need PUBLIC deals paid in USDFC.")
+    print("  Repairs (`repair-quote` / `repair-execute`) currently need PUBLIC deals paid in USDFC.")
 print("QUOTE_OK=true")
 PY
   then
@@ -763,7 +800,7 @@ run_execute() {
 
   for id in $(printf '%s\n' "$copies" | awk 'NF && $2 == "ACCEPTED" && $8 != "-" {print $1}'); do
     echo
-    echo "NOTE: deal $id is a repair deal still being set up. execute leaves it alone; continue it with the tooling's \`client repair\`."
+    echo "NOTE: deal $id is a repair deal still being set up. execute leaves it alone; continue it with repair-execute."
   done
 
   echo
@@ -892,6 +929,293 @@ run_fund() {
 }
 
 # ---------------------------------------------------------------------------
+# Repair — re-onboard a failed copy from another SP's healthy copy, with the
+# tooling's `client repair`. Only for PUBLIC deals paid in USDFC.
+#
+# `client repair` asks some questions whose safe answer is "no", and this
+# script answers every tooling prompt "yes". So everything those questions
+# guard is checked here first, and refused unless it is provably safe:
+#   - unmarked pending deals of the same dataset (proceed only if they are
+#     this skill's own ordinary copies: same manifest URL, no marker),
+#   - continuing an unmarked deal as the repair (--repair-deal: never used),
+#   - re-depositing when earlier deposits can't be checked or already cover
+#     the cost (--allow-unverified-history / --allow-repeat-deposit: never
+#     used; the tooling refuses, and the client takes it to the operator).
+# The retrieval deposit is non-refundable, so execute pins the source the
+# client approved and stops if its quote rose above the approved amount.
+# ---------------------------------------------------------------------------
+
+parse_repair_flags() {
+  REPAIR_OF=""; REPAIR_SOURCE_URL=""; MAX_RETRIEVAL=""; REPAIR_PRICE=""; REPAIR_MONTHS=""
+  while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die "$1 needs a value"
+    case "$1" in
+      --deal) REPAIR_OF="$2" ;;
+      --source-url) REPAIR_SOURCE_URL="${2%/}" ;;
+      --max-retrieval-usdfc) MAX_RETRIEVAL="$2" ;;
+      --price-per-tib-per-month) REPAIR_PRICE="$2" ;;
+      --duration-months) REPAIR_MONTHS="$2" ;;
+      *) die "unknown argument: $1 (run with no arguments for usage)" ;;
+    esac
+    shift 2
+  done
+  is_uint "$REPAIR_OF" && [ "$REPAIR_OF" -ge 1 ] || die "--deal <id of the deal being repaired> is required"
+  [ -z "$MAX_RETRIEVAL" ] || is_decimal "$MAX_RETRIEVAL" || die "--max-retrieval-usdfc must be a plain decimal (e.g. 0 or 12.5)"
+  [ -z "$REPAIR_PRICE" ] || is_decimal "$REPAIR_PRICE" || die "--price-per-tib-per-month must be a plain decimal"
+  [ -z "$REPAIR_MONTHS" ] || { is_uint "$REPAIR_MONTHS" && [ "$REPAIR_MONTHS" -ge 6 ]; } || die "--duration-months must be an integer >= 6"
+}
+
+# retrieval-client (large-paid-retrievals) quotes every candidate source,
+# so repairs need it even to quote. Detected, never installed.
+require_retrieval_client() {
+  if [ -n "${RETRIEVAL_CLIENT_PATH:-}" ] && [ -x "$RETRIEVAL_CLIENT_PATH" ]; then
+    return 0
+  fi
+  command -v retrieval-client >/dev/null 2>&1 && return 0
+  die "repairs need large-paid-retrievals' retrieval-client (it quotes the healthy SP; no wallet key is given to it), and it was not found in PATH or \$RETRIEVAL_CLIENT_PATH. It needs Go to build; ask the client before installing anything:
+  git clone https://github.com/fidlabs/large-paid-retrievals && cd large-paid-retrievals
+  CGO_ENABLED=0 go build -o bin/retrieval-client ./cmd/retrieval-client
+then put bin/retrieval-client in PATH, or export RETRIEVAL_CLIENT_PATH=/full/path/to/retrieval-client, and re-run."
+}
+
+# Reads the repaired deal and every other deal of this wallet, and prints
+# KEY=value lines: REPAIR_STATE=none|pending|done, REPAIR_DEAL=<id>, or
+# REFUSE=<reason> if repairing would need an answer this script won't give.
+repair_precheck() {
+  local work id adapter usdfc
+  work=$(mktemp -d)
+  adapter=$(global_evidence_adapter | tr '[:upper:]' '[:lower:]')
+  usdfc=$(grep -E '^USDC_TOKEN=' "$TOOLING_DIR/.env.mainnet" | head -1 | cut -d= -f2- | tr '[:upper:]' '[:lower:]')
+  cli_read client get-deals | pyjson 'print("\n".join(str(x["deal_id"]) for x in d))' > "$work/ids"
+  grep -qx "$REPAIR_OF" "$work/ids" || { rm -rf "$work"; die "deal $REPAIR_OF is not a deal of the configured client wallet"; }
+  for id in $(cat "$work/ids"); do
+    cli_read client get-deal "$id" | pyjson 'print(json.dumps(d))' >> "$work/deals.jsonl"
+  done
+  FCSS_OLD="$REPAIR_OF" FCSS_ADAPTER="$adapter" FCSS_USDFC="$usdfc" python3 - "$work/deals.jsonl" <<'PY'
+import json, os, sys
+deals = {d["deal"]["deal_id"]: d for d in map(json.loads, open(sys.argv[1]))}
+old_id, adapter, usdfc = int(os.environ["FCSS_OLD"]), os.environ["FCSS_ADAPTER"], os.environ["FCSS_USDFC"]
+old = deals[old_id]
+base = lambda d: d["data"]["manifest_location"].split("#")[0]
+def marker(d):
+    frag = d["data"]["manifest_location"].partition("#")[2]
+    return int(frag.split("=", 1)[1]) if frag.startswith("fcss-repair-of=") and frag.split("=", 1)[1].isdigit() else None
+refuse = []
+if old["deal"]["deal_type"] != "PUBLIC":
+    refuse.append(f"deal {old_id} is {old['deal']['deal_type']}; only PUBLIC deals can be repaired today")
+if old["payment"]["payment_token"].lower() != usdfc:
+    refuse.append(f"deal {old_id} is not paid in USDFC; only USDFC deals can be repaired")
+if marker(old) is not None:
+    refuse.append(f"deal {old_id} is itself the repair of deal {marker(old)}; repair that original deal instead")
+others = [d for i, d in deals.items() if i != old_id]
+same_url = [d for d in others if base(d) == base(old) and d["deal"]["state"] in ("ACCEPTED", "ACTIVE")]
+# The registry keeps a new deal away from organizations holding the same manifest *hash*. A deal made under
+# another evidence adapter has a different hash, so its organization (even the failing SP's) would not be excluded.
+mixed = [d["deal"]["deal_id"] for d in [old] + same_url if d["deal"]["evidence_adapter_address"].lower() != adapter]
+if mixed:
+    refuse.append(f"deal(s) {', '.join(map(str, mixed))} were made under a different evidence adapter than the market's current one, "
+                  f"so the market would not keep the repair deal away from their organizations (possibly the failing SP's own)")
+marked = [d for d in others if marker(d) == old_id and d["deal"]["state"] in ("PROPOSED", "ACCEPTED", "ACTIVE")]
+done = [d for d in marked if d["deal"]["state"] == "ACTIVE"]
+pending = [d for d in marked if d["deal"]["state"] != "ACTIVE"]
+if not marked:
+    # the tooling's own "propose anyway?" question (default No) covers these
+    unmarked = [d for d in others if marker(d) is None and d["deal"]["state"] in ("PROPOSED", "ACCEPTED")
+                and d["deal"]["provider_id"] != old["deal"]["provider_id"]
+                and d["terms"]["requested_size_bytes"] == old["terms"]["requested_size_bytes"]
+                and d["deal"]["proposed_at_epoch"] > old["deal"]["proposed_at_epoch"]]
+    strangers = [d["deal"]["deal_id"] for d in unmarked if base(d) != base(old)]
+    if strangers:
+        refuse.append(f"unmarked pending deal(s) {', '.join(map(str, strangers))} may store the same dataset under another manifest URL; "
+                      f"the tooling asks whether to propose another deal anyway, and this script won't answer that for the client")
+for r in refuse:
+    print("REFUSE=" + r)
+if done:
+    print("REPAIR_STATE=done"); print(f"REPAIR_DEAL={max(d['deal']['deal_id'] for d in done)}")
+elif pending:
+    p = max(pending, key=lambda d: d["deal"]["deal_id"])
+    print("REPAIR_STATE=pending"); print(f"REPAIR_DEAL={p['deal']['deal_id']}"); print(f"REPAIR_DEAL_STATE={p['deal']['state']}")
+else:
+    print("REPAIR_STATE=none")
+PY
+  rm -rf "$work"
+}
+
+repair_cli_args() {
+  REPAIR_ARGS=("$REPAIR_OF")
+  [ -n "$REPAIR_PRICE" ] && REPAIR_ARGS+=(--price-per-tib-per-month "$REPAIR_PRICE")
+  [ -n "$REPAIR_MONTHS" ] && REPAIR_ARGS+=(--duration-months "$REPAIR_MONTHS")
+  [ -n "$REPAIR_SOURCE_URL" ] && REPAIR_ARGS+=(--source-url "$REPAIR_SOURCE_URL")
+  return 0
+}
+
+# Dry run of the whole repair: nothing is sent. Prints the summary lines
+# REPAIR_SOURCE=<url> and REPAIR_RETRIEVAL_USDFC=<amount> (0 when free).
+repair_dry_run() {
+  local out
+  out=$(mktemp)
+  repair_cli_args
+  # --wait-minutes 0: a dry run must not sit in the acceptance wait.
+  if ! cli_yes_dry_run client repair "${REPAIR_ARGS[@]}" --wait-minutes 0 > "$out" 2>&1; then
+    tail -25 "$out" >&2
+    rm -f "$out"
+    die "the repair dry run failed (see above). Nothing was sent."
+  fi
+  python3 - "$out" <<'PY'
+import re, sys
+s = open(sys.argv[1]).read()
+src = cost = None
+m = re.search(r"One-off repair retrieval cost quoted by (\S+), paid once the matched SP accepts the deal: ([0-9.]+) USDFC", s)
+if m:
+    src, cost = m.group(1), m.group(2)
+m2 = re.search(r"Source: (\S+)", s)
+m3 = re.search(r"Retrieval cost quoted by the source: ([0-9.]+) USDFC", s)
+if m2 and m3:
+    src, cost = m2.group(1), m3.group(1)
+m4 = re.search(r"Healthy source (\S+) serves the data for free", s)
+if m4:
+    src, cost = m4.group(1), "0"
+for line in s.splitlines():
+    if any(k in line for k in ("Looking for a healthy SP", "Using source", "One-off repair", "This will cost you", "Continuing repair deal",
+                               "Healthy source", "Retrieval cost quoted", "Pieces:", "Source:", "No repair deal created")):
+        print("  " + line.strip()[:400])
+if src is None:
+    print("REPAIR_QUOTE_PARSE_FAILED"); print(s[-3000:])
+else:
+    print(f"REPAIR_SOURCE={src}"); print(f"REPAIR_RETRIEVAL_USDFC={cost}")
+PY
+  rm -f "$out"
+}
+
+# Re-quote for a repair deal that already exists (a resumed repair). The full
+# `client repair` dry run can't be used then: it would simulate init-deal,
+# and a simulated validator deployment makes the next init step fail. So only
+# the payment step is dry-run. Prints REPAIR_SOURCE= and
+# REPAIR_RETRIEVAL_USDFC=, plus REPAIR_ALREADY_PAID=1 when earlier deposits
+# already cover the cost (the real run then pays nothing).
+repair_resume_quote() {
+  local out rc=0
+  out=$(mktemp)
+  [ "$REPAIR_DEAL_STATE" = "ACCEPTED" ] || {
+    rm -f "$out"
+    die "repair deal $REPAIR_DEAL is still $REPAIR_DEAL_STATE: the new SP hasn't accepted it yet. Nothing was sent; re-run later."
+  }
+  local args=("$REPAIR_DEAL" --repair-of "$REPAIR_OF")
+  [ -n "$REPAIR_SOURCE_URL" ] && args+=(--source-url "$REPAIR_SOURCE_URL")
+  cli_yes_dry_run client pay-repair-retrieval "${args[@]}" > "$out" 2>&1 || rc=$?
+  FCSS_RC="$rc" python3 - "$out" <<'PY'
+import os, re, sys
+s = open(sys.argv[1]).read()
+src = cost = None
+m = re.search(r"Source: (\S+)", s); m2 = re.search(r"Retrieval cost quoted by the source: ([0-9.]+) USDFC", s)
+if m and m2:
+    src, cost = m.group(1), m2.group(1)
+m3 = re.search(r"Healthy source (\S+) serves the data for free", s)
+if m3:
+    src, cost = m3.group(1), "0"
+# only the refusal means earlier deposits fully cover the cost; a partial one prints "the remaining repair cost"
+paid = "not depositing again" in s
+for line in s.splitlines():
+    if any(k in line for k in ("Source:", "Pieces:", "Retrieval cost quoted", "already deposited", "Healthy source")):
+        print("  " + line.strip()[:400])
+if src is None or (os.environ["FCSS_RC"] != "0" and not paid):
+    print("REPAIR_QUOTE_PARSE_FAILED"); print(s[-3000:])
+else:
+    print(f"REPAIR_SOURCE={src}"); print(f"REPAIR_RETRIEVAL_USDFC={cost}")
+    if paid:
+        print("REPAIR_ALREADY_PAID=1")
+PY
+  rm -f "$out"
+}
+
+repair_common_checks() {
+  ensure_setup
+  require_sector_placement
+  require_retrieval_client
+  local pre
+  pre=$(repair_precheck)
+  if printf '%s\n' "$pre" | grep -q '^REFUSE='; then
+    printf '%s\n' "$pre" | sed -n 's/^REFUSE=/  - /p' >&2
+    die "this repair can't go ahead through this skill (reasons above). Nothing was sent. Take it to the market operator."
+  fi
+  REPAIR_STATE=$(printf '%s\n' "$pre" | sed -n 's/^REPAIR_STATE=//p')
+  REPAIR_DEAL=$(printf '%s\n' "$pre" | sed -n 's/^REPAIR_DEAL=//p')
+  REPAIR_DEAL_STATE=$(printf '%s\n' "$pre" | sed -n 's/^REPAIR_DEAL_STATE=//p')
+}
+
+run_repair_quote() {
+  parse_repair_flags "$@"
+  [ -z "$MAX_RETRIEVAL" ] || die "--max-retrieval-usdfc is for repair-execute"
+  repair_common_checks
+  if [ "$REPAIR_STATE" = "done" ]; then
+    echo "Deal $REPAIR_OF is already repaired: repair deal $REPAIR_DEAL is ACTIVE."
+    return 0
+  fi
+  local result
+  if [ "$REPAIR_STATE" = "pending" ]; then
+    echo "Repair deal $REPAIR_DEAL ($REPAIR_DEAL_STATE) already exists for deal $REPAIR_OF; repair-execute continues it."
+    echo "==> Dry run of its retrieval payment (nothing is sent)"
+    result=$(repair_resume_quote)
+  else
+    echo "==> Dry run of the repair (finds and quotes a healthy SP; nothing is sent)"
+    result=$(repair_dry_run)
+  fi
+  printf '%s\n' "$result" | grep -v '^REPAIR_SOURCE=\|^REPAIR_RETRIEVAL_USDFC=\|^REPAIR_ALREADY_PAID=' || true
+  printf '%s\n' "$result" | grep -q '^REPAIR_QUOTE_PARSE_FAILED' && die "could not read the source and cost from the dry run (output above)"
+  local src cost
+  src=$(printf '%s\n' "$result" | sed -n 's/^REPAIR_SOURCE=//p')
+  cost=$(printf '%s\n' "$result" | sed -n 's/^REPAIR_RETRIEVAL_USDFC=//p')
+  echo
+  echo "Healthy source: $src"
+  echo "One-off retrieval cost: $cost USDFC (0 = free: the new SP's Curio downloads from the source itself)."
+  printf '%s\n' "$result" | grep -q '^REPAIR_ALREADY_PAID=1' && echo "  Already deposited earlier for this repair deal: nothing more will be paid."
+  echo "  Paid only after the new SP accepts, into that SP's payee FilecoinPay account."
+  echo "  NOT refundable through the CLI or FilecoinPay: only the SP can return it."
+  echo "The new deal copies deal $REPAIR_OF's terms; its own monthly cost is the 'This will cost you' line above,"
+  echo "and init-deal deposits its first month."
+  echo
+  echo "Nothing has been proposed or paid. After the client explicitly approves, run:"
+  echo "  ./propose-filecoin-deal.sh repair-execute --deal $REPAIR_OF --source-url $src --max-retrieval-usdfc $cost$([ -n "$REPAIR_PRICE" ] && echo " --price-per-tib-per-month $REPAIR_PRICE")$([ -n "$REPAIR_MONTHS" ] && echo " --duration-months $REPAIR_MONTHS")"
+}
+
+run_repair_execute() {
+  parse_repair_flags "$@"
+  [ -n "$REPAIR_SOURCE_URL" ] || die "--source-url is required: the healthy source repair-quote printed, which the client approved"
+  [ -n "$MAX_RETRIEVAL" ] || die "--max-retrieval-usdfc is required: the retrieval cost repair-quote printed, which the client approved"
+  repair_common_checks
+  if [ "$REPAIR_STATE" = "done" ]; then
+    echo "Deal $REPAIR_OF is already repaired: repair deal $REPAIR_DEAL is ACTIVE."
+    return 0
+  fi
+
+  echo "==> Re-quoting the approved source (dry run; nothing is sent)"
+  local result cost
+  if [ "$REPAIR_STATE" = "pending" ]; then
+    result=$(repair_resume_quote)
+  else
+    result=$(repair_dry_run)
+  fi
+  printf '%s\n' "$result" | grep -q '^REPAIR_QUOTE_PARSE_FAILED' && { printf '%s\n' "$result"; die "could not read the current cost from the dry run"; }
+  cost=$(printf '%s\n' "$result" | sed -n 's/^REPAIR_RETRIEVAL_USDFC=//p')
+  printf '%s\n' "$result" | grep -q '^REPAIR_ALREADY_PAID=1' && cost=0
+  python3 -c 'import sys; from decimal import Decimal as D; sys.exit(0 if D(sys.argv[1]) <= D(sys.argv[2]) else 1)' "$cost" "$MAX_RETRIEVAL" \
+    || die "the source now quotes $cost USDFC, above the approved $MAX_RETRIEVAL USDFC. Nothing was sent. Run repair-quote again and get a new approval."
+  echo "    current quote: $cost USDFC (approved up to $MAX_RETRIEVAL)"
+
+  echo "==> client repair $REPAIR_OF (propose, wait for acceptance, retrieval deposit, init-deal, submit-ddo, deposit-for-deals)"
+  repair_cli_args
+  cli_yes_logged client repair "${REPAIR_ARGS[@]}" \
+    || die "client repair failed (see output above). It is resumable: fix the cause and re-run the same repair-execute command. If it refused because earlier deposits can't be checked or already cover the cost, do not override that; take it to the market operator."
+
+  echo
+  echo "Track it with ./propose-filecoin-deal.sh status --manifest-url <the dataset's manifest URL>; the repair deal is listed"
+  echo "as 'repair of deal $REPAIR_OF'. If the new SP had not accepted yet, re-run this same repair-execute command later."
+  echo "For a paid source, the new SP downloads with its own tooling:"
+  echo "  python3 porep_tooling_cli.py sp onboard-data <repair-deal-id> --output-dir <dir> --downloader lpr --payee-key-file <file>"
+  echo "For a free source, the new SP's Curio downloads the data itself; the SP runs nothing."
+}
+
+# ---------------------------------------------------------------------------
 
 case "$MODE" in
   setup) run_setup ;;
@@ -899,5 +1223,7 @@ case "$MODE" in
   execute) run_execute "$@" ;;
   status) run_status "$@" ;;
   fund) run_fund "$@" ;;
+  repair-quote) run_repair_quote "$@" ;;
+  repair-execute) run_repair_execute "$@" ;;
   *) usage ;;
 esac
