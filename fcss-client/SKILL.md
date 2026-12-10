@@ -1,7 +1,7 @@
 ---
 name: fcss-client
-description: Use when a client wants to store or archive data via the Filecoin Cold Storage Service (FCSS) / PoRep Market — preparing a raw dataset into Singularity CAR files, uploading pieces and a manifest to client-owned cloud storage (S3, Cloudflare R2, GCS, or any S3-compatible bucket), then proposing and completing TWO independent PoRep Market storage deals (two copies, two different storage-provider organizations) via filecoin-porep-market-tooling. Reach for this whenever the user wants to actually store data through FCSS or the PoRep Market, even if they don't name the tools. Triggers on "archive to Filecoin", "Filecoin cold storage", "FCSS", "PoRep Market", "store my data on Filecoin", "onboard to Filecoin", "propose a deal", "Singularity", "prepare a dataset for Filecoin", "porep-market-tooling", "DataCap allocation", "manifest URL". Client-side only — it never runs storage-provider commands (onboard-data, claiming allocations); it hands the SPs what they need and tracks their progress. All PoRep Market operations here run on Filecoin MAINNET — there is no testnet deployment today — so proposing, allocating, and depositing all spend real FIL and USDFC. Assumes nothing is pre-installed except Docker, git, python3, curl, and jq; Singularity, the tooling CLI, and rclone are all bootstrapped automatically.
-version: 0.2.0
+description: Use when a client wants to store or archive data via the Filecoin Cold Storage Service (FCSS) / PoRep Market — preparing a raw dataset into Singularity CAR files, uploading pieces and a manifest to client-owned cloud storage (S3, Cloudflare R2, GCS, or any S3-compatible bucket), then proposing and completing TWO independent PoRep Market storage deals (two copies, two different storage-provider organizations) via filecoin-porep-market-tooling. Reach for this whenever the user wants to actually store data through FCSS or the PoRep Market, even if they don't name the tools. Triggers on "archive to Filecoin", "Filecoin cold storage", "FCSS", "PoRep Market", "store my data on Filecoin", "onboard to Filecoin", "propose a deal", "Singularity", "prepare a dataset for Filecoin", "porep-market-tooling", "submit DDO", "manifest URL". Client-side only — it never runs storage-provider commands (sp onboard-data, sealing); it hands the SPs what they need and tracks their progress. All PoRep Market operations here run on Filecoin MAINNET — there is no testnet deployment today — so proposing and depositing spend real FIL and USDFC. Assumes nothing is pre-installed except Docker, git, python3, curl, and jq; Singularity, the tooling CLI, and rclone are all bootstrapped automatically.
+version: 0.3.0
 license: Apache-2.0
 ---
 
@@ -13,8 +13,15 @@ with no assumption that Singularity, the PoRep Market tooling, or anything
 besides Docker/git/python3 is already installed.
 
 **Everything here runs on Filecoin mainnet. There is no testnet
-deployment.** Every deal proposal, DataCap allocation, and USDFC deposit
+deployment.** Every deal proposal, payment-rail setup, and USDFC deposit
 spends real money from the first `execute` — see Security & Agent Safety.
+
+**Evidence model (as of 2026-12-10):** the market uses the
+`SECTOR_PLACEMENT` evidence adapter. There are no DataCap allocations; the
+client submits every piece to the SP's Curio as a DDO deal, and the SP
+proves placement when sealing. `propose-filecoin-deal.sh` checks this
+before every `quote`/`execute` and refuses to run if the market ever
+switches adapters again.
 
 This skill has two bundled scripts, used in sequence:
 
@@ -70,9 +77,10 @@ for at least two matching organizations before anything is proposed.
 |---|---|---|---|
 | `propose-deal` | client | Matched to an SP offer on-chain | `ACCEPTED` |
 | `init-deal` | client | Validator deployed, first month deposited into FilecoinPay, payment rail created | `ACCEPTED` |
-| `make-allocations` | client | DataCap allocated for every piece, DataCap posting finished | `ACCEPTED` |
-| `sp onboard-data` (+ claim) | **SP** | SP downloads from the client's bucket, seals, claims the allocations | `ACCEPTED` |
-| activation | market | Evidence accepted, SP starts being paid | `ACTIVE` |
+| `submit-ddo` | client | Every piece submitted to the SP's Curio as a DDO deal (signed by the client wallet, off-chain) | `ACCEPTED` |
+| `deposit-for-deals` | client | Tops up FilecoinPay if anything is short (usually nothing right after `init-deal`) | `ACCEPTED` |
+| `sp onboard-data` + import | **SP** | SP downloads from the client's bucket and imports into Curio — or, with `--source-url`, the SP's Curio downloads the pieces itself and the SP runs nothing | `ACCEPTED` |
+| sealing + activation | SP / market | SP seals every piece with its placement notification; once all are proven the deal activates and the SP starts being paid | `ACTIVE` |
 | ongoing | client | Keep FilecoinPay funded month to month | `ACTIVE` |
 
 Other terminal states: `REJECTED`, `EXPIRED`, `EARLY_TERMINATED`, `FINALIZED`.
@@ -184,20 +192,28 @@ The manifest **must** be the raw, unmodified response of Singularity's own
 `storagePath`; exactly one `dag` piece (≥ 1 MiB) and at least one `data`
 piece; and all pieces sharing the same `preparationId`/`attachmentId`.
 
-**A published manifest is immutable.** Each deal stores a hash of the
-manifest's exact bytes, and the client cannot repoint a deal to another
+**One more rule from the tooling's `submit-ddo`:** every piece's
+`pieceSize` must be exactly the padded size its `fileSize` implies. The
+Singularity build the prep script runs satisfies this (it pads small CAR
+files themselves up to 1 MiB), but the prep script checks it anyway before
+uploading, so a manifest the tooling would refuse never gets proposed.
+
+**A published manifest is immutable.** Each deal stores the manifest URL
+and a hash of the manifest — under `SECTOR_PLACEMENT`, a commitment to its
+exact set of pieces — and the client cannot repoint a deal to another
 manifest (only the market operator can, and only before the SP submits
-evidence). Re-running
-prep for the same `dataset_name` leaves an identical manifest alone and
-refuses to overwrite a different one — prepare changed data under a new
-`dataset_name`.
+evidence). Re-running prep for the same `dataset_name` leaves an identical
+manifest alone and refuses to overwrite a different one — prepare changed
+data under a new `dataset_name`.
 
 Storage-provider tooling never reads a URL out of the manifest — it always
 reconstructs `{manifest_hostname}:{port}/piece/{pieceCid}` itself, and
 always appends a port (default `7777`), even when given `--host`. Public
 buckets only serve `443`, hence the `--port 443` note. This is also why
 every piece is uploaded to `piece/<pieceCid>` — no file extension — at the
-**bucket root**, never nested under a per-dataset prefix.
+**bucket root**, never nested under a per-dataset prefix. The same layout
+is what `execute --source-url <public_base_url>` relies on: the SP's Curio
+fetches `<public_base_url>/piece/<pieceCid>`, with no port appended.
 
 ## Phase 2 — Two deals
 
@@ -228,7 +244,9 @@ Briefly explain each; they apply identically to both copies.
   client, and the script has no default.** Public: anyone can retrieve the
   data. Private: retrieval is limited to the client and wallets it later
   authorizes with a signed retrieval voucher (`client
-  sign-retrieval-voucher`, run from the tooling directory).
+  sign-retrieval-voucher`, run from the tooling directory). Tell the
+  client that **a private deal cannot currently be repaired** (re-onboarded
+  from another SP if its SP loses the data); `quote` repeats this.
 - **`--retrievability-pct`** — 0–100. `0` means "don't care."
 - **`--bandwidth-mbps`** — 0–64000. `0` = don't care.
 - **`--latency-ms`** — `0` = don't care. **Any value above 0 only matches
@@ -242,7 +260,17 @@ Briefly explain each; they apply identically to both copies.
   convert this to smallest units; the tooling does that.
 - **`--payment-token`** — optional; defaults to USDFC. Only change it if the
   client explicitly wants another allowed token *and* `quote` shows offers
-  accepting it.
+  accepting it. Only USDFC deals can be repaired.
+- **`--source-url <public_base_url>`** — optional, off by default; don't
+  suggest it unprompted, but offer it when the client wants the SPs to have
+  nothing to run. The bucket's public base URL (the prep script's
+  `--public-base-url`). With it, `submit-ddo` tells each SP's Curio to
+  download the pieces from the bucket itself instead of the SP running
+  `sp onboard-data`. It only works if the SP's Curio supports HTTP data
+  sources — `submit-ddo` preflights this and stops for that copy if not;
+  then re-run `execute` without the flag. Not yet tested against a real
+  mainnet SP, which is why it isn't the default. Pass it to `quote` as well
+  so the flags stay identical; `quote` checks every piece answers there.
 
 ### `quote` — read-only, touches nothing on-chain
 
@@ -269,36 +297,48 @@ Only after explicit approval of the quoted terms and cost, and with exactly
 the same flags as `quote`. It:
 
 1. Proposes copies until two live copies of this manifest exist on-chain
-   (it counts existing ones first, so it never creates a third), and checks
-   the two are held by different organizations.
+   (it counts existing ones first, so it never creates a third; repair
+   deals for this manifest count too), and checks they are held by
+   different organizations.
 2. Runs `init-deal` for each copy: deploys the validator, deposits the
    first month, creates the payment rail.
-3. Runs `make-allocations` for each copy: DataCap for every piece, then
-   finishes DataCap posting. Large datasets go in batches; this can take a
-   while.
-4. Prints, per deal, the exact commands the SP needs.
+3. Runs `submit-ddo` for each copy: finds the SP's Curio endpoint from the
+   SP's on-chain addresses, preflights it, and submits every piece as a DDO
+   deal (offline data, or with `--source-url` an HTTP source).
+4. Runs `deposit-for-deals` for each copy, which tops up only a shortfall.
+5. Prints, per deal, what the SP needs to do.
 
 **Run it in the background**, and report back when it completes or fails.
-It is **resumable**: every step checks on-chain state first, so after any
-failure, fix the cause and re-run the same command. Never propose
-replacement deals some other way — re-running `execute` is the recovery
-path. Full output of each transactional command is kept in `logs/`.
+It is **resumable**: every step checks on-chain (or Curio) state first, so
+after any failure, fix the cause and re-run the same command. One
+exception: if a piece shows as **failed** in the SP's Curio, re-running
+will not resubmit it — give the client the error to raise with the SP or
+market operator. Never propose replacement deals by hand — while setting
+up copies, re-running `execute` is the recovery path. (Repairing a copy
+whose SP later loses the data is a different thing; see **When a copy
+fails** below.) Full output of each transactional command is kept in
+`logs/`.
 
 ### Hand off to the storage providers — never run SP commands
 
 This skill does not run storage-provider commands, even if the client
 operates an SP themselves. After `execute`, give the client the per-deal SP
 block it printed and explain what happens next:
-[references/sp-handoff.md](references/sp-handoff.md). Key points: each SP
-runs `sp onboard-data <deal> --output-dir <dir> --port 443 --claim-allocations
-<curio|boost>`; DataCap allocations expire about 30 days after
-`make-allocations`, so the SPs should start promptly.
+[references/sp-handoff.md](references/sp-handoff.md). Key points: without
+`--source-url`, each SP runs `sp onboard-data <deal> --output-dir <dir>
+--port 443` and imports the pieces into Curio, which is waiting for them
+since `submit-ddo`; with `--source-url`, the SP's Curio fetches the pieces
+itself. There is no `--claim-allocations` any more — if an SP has old
+instructions with it, they should drop it.
 
 ### `status` — read-only tracking
 
-Shows both copies' state, SP, organization, payment rail, price, evidence
-coverage, and the FilecoinPay balance. Use it to answer "is my data stored
-yet?" — a copy is done when its deal is `ACTIVE` with all bytes covered.
+Shows every copy's state, SP, organization, payment rail, price, evidence
+coverage, and the FilecoinPay balance; for a copy still `ACCEPTED`, also a
+summary of its pieces' Curio DDO statuses (and any errors). Repair deals
+for the same manifest are listed too, labelled. Use it to answer "is my
+data stored yet?" — a copy is done when its deal is `ACTIVE` with all bytes
+covered.
 Sealing large datasets takes days to weeks; check periodically rather than
 polling tightly.
 
@@ -342,6 +382,16 @@ figure and get explicit approval before each run.
 **Resuming after an interruption:** re-run `execute` with the same flags. It
 finds the copies that already exist and finishes only what is missing.
 
+**When a copy fails** (its SP stops storing the data, or the deal ends
+early): don't improvise. If a copy's deal has *ended* and the bucket still
+serves the data, re-running `execute` proposes a fresh copy from the bucket
+(after a new `quote` and approval). If the SP lost the data while the deal
+is still live, or the bucket is gone, the fix is a **repair**: a new deal
+with another SP that fetches the data from the remaining healthy copy. The
+PoRep Market tooling's `client repair <deal-id>` does this; repairs need
+PUBLIC deals paid in USDFC. Bring the client to the market operator if in
+doubt.
+
 **Re-running prep for the same dataset** reuses the existing local Docker
 stack, storages, and preparation. An identical manifest is left as is; a
 different one is refused. Changing `source_dir`/`output_dir` for an
@@ -351,8 +401,8 @@ already-prepared `dataset_name` also fails with a clear error — use a new
 ## Security & Agent Safety
 
 - **Money moves are real, from the first `execute`.** There is no testnet.
-  `execute` signs transactions that propose deals, deposit USDFC, and
-  allocate DataCap; `fund` deposits more. All irreversible once confirmed.
+  `execute` signs transactions that propose deals and deposit USDFC, and
+  signs DDO submissions to the SPs; `fund` deposits more. All irreversible once confirmed.
   Always show `quote` and get explicit human confirmation before `execute`,
   and again before each `fund`. Never chain `quote` → `execute`
   autonomously.
@@ -383,6 +433,11 @@ Full detail, including exact error text, is in
 |---|---|
 | `quote` says NOT ENOUGH MATCHES, or `execute` fails with `NoOfferMatched` | Terms exclude all but one organization — most often `--latency-ms` above 0, or max price below the second-cheapest organization |
 | `init-deal` fails with a balance error | Wallet holds less USDFC than the first month's deposit |
+| `submit-ddo` can't find or reach the SP's Curio, or the preflight fails | SP's Curio Market endpoint not advertised/reachable, or (with `--source-url`) no HTTP data source support — retry later, or re-run without `--source-url` |
+| `submit-ddo`: `already exists in Curio but failed` | That piece failed on the SP's side; re-running won't resubmit it — escalate to the SP / market operator |
+| Prep stops: `fileSize ... implies pieceSize ...` | Singularity padded a piece differently from what the tooling's `submit-ddo` expects — don't propose; raise with the maintainers |
+| Script refuses: `live copies ... created under a different evidence adapter` | An older DataCap-era copy exists; a new copy might land with the same organization — escalate to the operator |
+| Script refuses: `evidence adapter is ..., but this script is ... verified for SECTOR_PLACEMENT only` | The market switched evidence adapters; the skill needs updating — don't work around it |
 | `manifest URL must answer HTTP 200 directly` | Public URL redirects, or isn't public yet |
 | `Manifest URL resolves to a disallowed IP address` | Manifest host resolves to a private/loopback address |
 | `a different manifest is already published` | Re-ran prep with changed data under the same `dataset_name` |
@@ -393,7 +448,7 @@ Full detail, including exact error text, is in
 ## References
 
 - [PoRep Market contracts](https://github.com/fidlabs/porep-market)
-- [filecoin-porep-market-tooling](https://github.com/fidlabs/filecoin-porep-market-tooling) — the CLI `propose-filecoin-deal.sh` wraps (pinned commit in the script's `TOOLING_REF`)
+- [filecoin-porep-market-tooling](https://github.com/fidlabs/filecoin-porep-market-tooling) — the CLI `propose-filecoin-deal.sh` wraps (pinned commit in the script's `TOOLING_REF`, currently `b2d81e1`, 2026-11-09)
 - [Singularity](https://github.com/data-preservation-programs/singularity) — data preparation engine
 - [references/troubleshooting.md](references/troubleshooting.md)
 - [references/storage-backend-setup.md](references/storage-backend-setup.md)
