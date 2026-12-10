@@ -406,10 +406,10 @@ still serves it. Full detail: [references/repair.md](references/repair.md).
   --source-url <source repair-quote printed> --max-retrieval-usdfc <cost it printed>
 ```
 
-- **Only PUBLIC deals paid in USDFC** can be repaired today, and not next
-  to deals made under the older DataCap evidence adapter. `repair-quote`
-  refuses anything else, with the reason — take those to the market
-  operator.
+- **Only PUBLIC deals paid in USDFC, onboarded under the current
+  SECTOR_PLACEMENT adapter**, can be repaired. Deals from the DataCap era are
+  out of scope by design. `repair-quote` refuses anything else and gives
+  the reason.
 - **Needs `retrieval-client`** (large-paid-retrievals), even to quote.
   `repair-quote` prints how to build it (Go). Ask the client before
   installing anything.
@@ -470,7 +470,7 @@ Full detail, including exact error text, is in
 | `submit-ddo` can't find or reach the SP's Curio, or the preflight fails | SP's Curio Market endpoint not advertised/reachable, or (with `--source-url`) no HTTP data source support — retry later, or re-run without `--source-url` |
 | `submit-ddo`: `already exists in Curio but failed` | That piece failed on the SP's side; re-running won't resubmit it — escalate to the SP / market operator |
 | Prep stops: `fileSize ... implies pieceSize ...` | Singularity padded a piece differently from what the tooling's `submit-ddo` expects — don't propose; raise with the maintainers |
-| `repair-quote` refuses with reasons | Deal is private / not USDFC / DataCap-era, or ambiguous pending deals exist — operator decision, see references/repair.md |
+| `repair-quote` refuses with reasons | Deal is private / not USDFC / DataCap-era (all out of scope), or ambiguous pending deals exist (operator decision) — see references/repair.md |
 | `repair-execute`: `the source now quotes ... above the approved ...` | The healthy SP's price rose — re-quote and get a new approval |
 | `repair-quote`/`repair-execute` die: `retrieval-client ... was not found` | Build it (needs Go — ask first), see references/repair.md |
 | Script refuses: `live copies ... created under a different evidence adapter` | An older DataCap-era copy exists; a new copy might land with the same organization — escalate to the operator |

@@ -15,7 +15,7 @@ repair-quote` / `repair-execute`.
 | A copy's SP **lost or stopped serving the data**, deal still live — or the bucket is gone | Repair (this page) |
 | Still setting up copies (`execute` hasn't finished) | Not a repair: re-run `execute` |
 | The deal is PRIVATE, or not paid in USDFC | Can't be repaired today (large-paid-retrievals settles in USDFC and serves private data only with an owner voucher, which repairs don't support yet). Take it to the market operator |
-| The deal (or another copy of the dataset) was made under the older DataCap evidence adapter | The skill refuses: the market keeps a new deal away from organizations holding the same manifest *hash*, and those deals have a different hash, so the repair could be matched back to the failing SP's own organization. Take it to the market operator |
+| The deal (or another copy of the dataset) was onboarded under the older DataCap evidence adapter | Out of scope: repairs are only supported for deals onboarded under the current SECTOR_PLACEMENT adapter, and the skill refuses the rest |
 
 Deciding that a copy has "failed" is the client's call (with the market
 operator); the skill does not diagnose SPs. `status` shows each copy's
@@ -128,8 +128,6 @@ anything runs, the script refuses unless it is provably safe:
 - The funding check counts all of the client's deposits to that payee since
   the deal was proposed, so concurrent repairs between the same client and
   SP share one budget.
-- Repairs next to DataCap-era deals are refused by this skill (see above);
-  that is an open issue for the PoRep Market maintainers.
 
 After a repair, `status --manifest-url <url>` lists the repair deal as
 "repair of deal N", and `fund` covers it with the rest of the wallet's deals.

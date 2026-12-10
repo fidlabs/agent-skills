@@ -1013,8 +1013,10 @@ same_url = [d for d in others if base(d) == base(old) and d["deal"]["state"] in 
 # another evidence adapter has a different hash, so its organization (even the failing SP's) would not be excluded.
 mixed = [d["deal"]["deal_id"] for d in [old] + same_url if d["deal"]["evidence_adapter_address"].lower() != adapter]
 if mixed:
-    refuse.append(f"deal(s) {', '.join(map(str, mixed))} were made under a different evidence adapter than the market's current one, "
-                  f"so the market would not keep the repair deal away from their organizations (possibly the failing SP's own)")
+    # Out of scope by design: repairs are for deals onboarded under the current (SECTOR_PLACEMENT) adapter. Next to an older
+    # (DataCap-era) deal the market wouldn't keep the repair away from that deal's organization, as the manifest hashes differ.
+    refuse.append(f"deal(s) {', '.join(map(str, mixed))} were onboarded under the older DataCap evidence adapter; repairs are "
+                  f"only supported for deals onboarded under the current SECTOR_PLACEMENT adapter")
 marked = [d for d in others if marker(d) == old_id and d["deal"]["state"] in ("PROPOSED", "ACCEPTED", "ACTIVE")]
 done = [d for d in marked if d["deal"]["state"] == "ACTIVE"]
 pending = [d for d in marked if d["deal"]["state"] != "ACTIVE"]
@@ -1027,7 +1029,7 @@ if not marked:
     strangers = [d["deal"]["deal_id"] for d in unmarked if base(d) != base(old)]
     if strangers:
         refuse.append(f"unmarked pending deal(s) {', '.join(map(str, strangers))} may store the same dataset under another manifest URL; "
-                      f"the tooling asks whether to propose another deal anyway, and this script won't answer that for the client")
+                      f"the tooling asks whether to propose another deal anyway, and this script won't answer that for the client; take it to the market operator")
 for r in refuse:
     print("REFUSE=" + r)
 if done:
@@ -1136,7 +1138,7 @@ repair_common_checks() {
   pre=$(repair_precheck)
   if printf '%s\n' "$pre" | grep -q '^REFUSE='; then
     printf '%s\n' "$pre" | sed -n 's/^REFUSE=/  - /p' >&2
-    die "this repair can't go ahead through this skill (reasons above). Nothing was sent. Take it to the market operator."
+    die "this repair can't go ahead through this skill (reasons above). Nothing was sent."
   fi
   REPAIR_STATE=$(printf '%s\n' "$pre" | sed -n 's/^REPAIR_STATE=//p')
   REPAIR_DEAL=$(printf '%s\n' "$pre" | sed -n 's/^REPAIR_DEAL=//p')
