@@ -66,7 +66,15 @@ terms).
 **`repair-execute`** — moves real money; needs its own explicit approval of
 what `repair-quote` showed. It re-quotes the approved source first and
 **stops if the cost rose** above `--max-retrieval-usdfc`, then runs
-`client repair` for real:
+`client repair` for real. The tooling quotes the source again when it
+proposes and again when it pays, so the script answers the tooling's
+questions one by one instead of with a blanket "yes": the proposal and the
+retrieval deposit are confirmed only if that moment's quote is from the
+approved source and its total is within `--max-retrieval-usdfc`, and any
+question it doesn't recognise is answered "no". A "no" stops the tooling, so
+nothing past that question is sent; a repair deal already proposed stays
+on-chain and the next run (after a fresh `repair-quote` and approval)
+continues it.
 
 1. proposes the repair deal, marked on-chain as the repair of the failed
    deal (`<manifest URL>#fcss-repair-of=<deal-id>`; a URL fragment is never
@@ -106,9 +114,11 @@ without a fresh check. When the repair deal is
 
 ## Safety checks the skill does itself
 
-`client repair` asks some questions whose safe answer is "no", and the
-script answers tooling prompts "yes" once a human has approved. So before
-anything runs, the script refuses unless it is provably safe:
+`client repair` asks some questions whose safe answer is "no". The script
+answers the deal's routine questions "yes" once a human has approved, the
+proposal and the retrieval deposit only within the approved source and cap,
+and anything else "no". On top of that, before anything runs, the script
+refuses unless it is provably safe:
 
 - **Unmarked pending deals of the same dataset** (the tooling asks "propose
   another deal anyway?"): allowed only when they are this skill's own
@@ -125,6 +135,11 @@ anything runs, the script refuses unless it is provably safe:
 - The new SP's payee account also collects that SP's earnings, and
   large-paid-retrievals has no spend cap: if the healthy SP's price rises
   mid-download, the difference comes out of those funds.
+- With `--source-url` pinned, the tooling doesn't exclude the source's own
+  SP when matching the repair deal. If the source is another client's copy,
+  the market could match the repair to that same SP, and the client would
+  pay it to retrieve from itself. The cap still holds; check the new deal's
+  provider against the source before the SP starts downloading.
 - The funding check counts all of the client's deposits to that payee since
   the deal was proposed, so concurrent repairs between the same client and
   SP share one budget.
