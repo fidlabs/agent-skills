@@ -1,7 +1,7 @@
 ---
 name: fcss-client
 description: Use when a client wants to store data on Filecoin via the Filecoin Cold Storage Service (FCSS) / PoRep Market — preparing a dataset into Singularity CAR files, uploading them to the client's own bucket (S3, R2, GCS, S3-compatible), then proposing and completing TWO independent PoRep Market deals (two copies, two SP organizations) with filecoin-porep-market-tooling; also for repairing a copy whose storage provider lost the data, by re-onboarding it from another SP. Use even if the tools aren't named. Triggers on "archive to Filecoin", "Filecoin cold storage", "FCSS", "PoRep Market", "store my data on Filecoin", "onboard to Filecoin", "prepare a dataset for Filecoin", "propose a deal", "Singularity", "porep-market-tooling", "submit DDO", "manifest URL", "repair my copy", "SP lost my data", "client repair". Client-side only — never runs storage-provider commands. Runs on Filecoin MAINNET (no testnet), so proposing and depositing spend real FIL and USDFC. Needs only Docker, git, python3, curl, jq.
-version: 0.4.0
+version: 0.4.1
 license: Apache-2.0
 ---
 
@@ -418,7 +418,9 @@ still serves it. Full detail: [references/repair.md](references/repair.md).
   (0 = free) and the new deal's monthly cost, and say plainly that a paid
   retrieval deposit is **not refundable** except by the SP.
 - **`repair-execute` needs its own explicit approval.** It pins the
-  approved source and stops if the cost rose. Run it in the background; it
+  approved source and stops if the cost rose above `--max-retrieval-usdfc`,
+  checked against the tooling's own quote at proposal and again right before
+  the deposit. Run it in the background; it
   is resumable — re-run the same command after any failure or if the new SP
   hadn't accepted yet.
 - The new SP's part: nothing for a free source (its Curio downloads from
@@ -471,7 +473,7 @@ Full detail, including exact error text, is in
 | `submit-ddo`: `already exists in Curio but failed` | That piece failed on the SP's side; re-running won't resubmit it — escalate to the SP / market operator |
 | Prep stops: `fileSize ... implies pieceSize ...` | Singularity padded a piece differently from what the tooling's `submit-ddo` expects — don't propose; raise with the maintainers |
 | `repair-quote` refuses with reasons | Deal is private / not USDFC / DataCap-era (all out of scope), or ambiguous pending deals exist (operator decision) — see references/repair.md |
-| `repair-execute`: `the source now quotes ... above the approved ...` | The healthy SP's price rose — re-quote and get a new approval |
+| `repair-execute`: `the source now quotes ... above the approved ...` / `stopped before the step above` | The healthy SP's price rose (or the source changed) — nothing past that point was sent; re-quote with `repair-quote`, get a new approval, re-run `repair-execute` (it reuses an already proposed repair deal) |
 | `repair-quote`/`repair-execute` die: `retrieval-client ... was not found` | Build it (needs Go — ask first), see references/repair.md |
 | Script refuses: `live copies ... created under a different evidence adapter` | An older DataCap-era copy exists; a new copy might land with the same organization — escalate to the operator |
 | Script refuses: `evidence adapter is ..., but this script is ... verified for SECTOR_PLACEMENT only` | The market switched evidence adapters; the skill needs updating — don't work around it |

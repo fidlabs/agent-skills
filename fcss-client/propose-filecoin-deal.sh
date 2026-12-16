@@ -213,6 +213,134 @@ cli_yes_logged() {
   cli_yes "$@" 2>&1 | tee "$log"
 }
 
+# Runs the real `client repair` without the blanket "yes". The tooling re-quotes
+# the source when it proposes (and again when it pays), and its deposit
+# confirmation is the only gate on the non-refundable payment, so the prompts
+# are answered one by one from what the tooling printed just before:
+#   - the proposal: only if the last proposal-time quote is from the approved
+#     source and within --max-retrieval-usdfc,
+#   - the retrieval deposit: only if this payment's quote ("Source:" and
+#     "Retrieval cost quoted by the source:") is from the approved source and
+#     its total is within the cap (the deposit itself may be just a shortfall),
+#   - the deal's own steps (validator, rail, first month, DDO submission,
+#     deal funding, manifest retry, "Print deals?"): yes,
+#   - anything else, including "Show manifest?" and the re-deposit WARNING
+#     questions: no.
+# A "no" makes the tooling abort, so nothing past that prompt is sent. Once
+# anything has been refused, every later prompt is answered "no" as well.
+# Args: <cap> <approved source url> <log file> -- client repair ...
+cli_repair_guarded() {
+  local cap="$1" src="$2" log="$3"; shift 3
+  [ "$1" = "--" ] && shift
+  local env_args=()
+  local line
+  while IFS= read -r line; do
+    env_args+=("$line")
+  done < <(pinned_config_env)
+  python3 - "$cap" "$src" "$log" "$TOOLING_DIR" \
+    env SKIP_SELF_UPDATE=true DRY_RUN=false PYTHONUNBUFFERED=1 ${env_args[@]+"${env_args[@]}"} \
+    "$VENV_DIR/bin/python" porep_tooling_cli.py "$@" <<'PY'
+import codecs, os, re, select, subprocess, sys
+from decimal import Decimal, InvalidOperation
+
+cap, src, log_path, cwd, cmd = Decimal(sys.argv[1]), sys.argv[2].rstrip("/"), sys.argv[3], sys.argv[4], sys.argv[5:]
+log = open(log_path, "ab")
+p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+fd = p.stdout.fileno()
+dec = codecs.getincrementaldecoder("utf-8")("replace")
+transcript = ""   # everything the tooling printed
+window = ""       # printed since the last answer: the current prompt and what led to it
+refused = None
+
+# click prompts from the tooling's utils.confirm / confirm_ok: never followed by a newline
+PROMPT_END = re.compile(r"\[(?:yes|Yes)/(?:no|No)(?:/all)?\]: $|\[Press enter to continue\] $")
+YES = [re.compile(r) for r in (
+    r"Deploy and set validator for deal ID \d+\?",
+    r"Initialize FileCoinPay rail for deal ID \d+\?",
+    r"Deposit \S+ \S+ for deal ID \d+ from address \S+ and approve operator",  # init-deal: the deal's first month
+    r"Deposit \S+ \S+ to \S+ FileCoinPay account\?",                          # deposit-for-deals: the client's own account
+    r"Submit \d+ DDO deal\(s\) to \S+\?",
+    r"Print deals\?",
+    r"Failed to fetch manifest:[\s\S]*Retry\?",
+)]
+
+def amount(s):
+    try:
+        return Decimal(s)
+    except InvalidOperation:
+        return None
+
+def decide(prompt):
+    # -> (answer, reason for refusing or None)
+    if re.search(r"Proposing deal[\s\S]*Continue\?", prompt):
+        quotes = re.findall(r"One-off repair retrieval cost quoted by (\S+), paid once the matched SP accepts the deal: ([0-9.]+) USDFC", transcript)
+        if not quotes:
+            return "no", "the proposal came without a retrieval quote"
+        url, cost = quotes[-1]
+        if url.rstrip("/") != src:
+            return "no", f"the proposal-time quote is from {url}, not the approved source {src}"
+        if amount(cost) is None or amount(cost) > cap:
+            return "no", f"the proposal-time quote is {cost} USDFC, above the approved {cap} USDFC"
+        return "yes", None
+    if re.search(r"Deposit \S+ \S+ one-off from \S+ into the FileCoinPay account\s+of deal ID \d+", prompt):
+        s = re.findall(r"^\s*Source: (\S+)", window, re.M)
+        c = re.findall(r"Retrieval cost quoted by the source: ([0-9.]+) ", window)
+        if not s or not c:
+            return "no", "the retrieval deposit question came without the source and its quote"
+        if s[-1].rstrip("/") != src:
+            return "no", f"the retrieval deposit is for source {s[-1]}, not the approved source {src}"
+        if amount(c[-1]) is None or amount(c[-1]) > cap:
+            return "no", f"the source now quotes {c[-1]} USDFC, above the approved {cap} USDFC"
+        return "yes", None
+    if any(r.search(prompt) for r in YES):
+        return "yes", None
+    if re.search(r"Show manifest\? \[", prompt):
+        return "no", None  # harmless: it only pages the manifest out
+    return "no", "the tooling asked a question this script doesn't recognise"
+
+def answer(a):
+    try:
+        p.stdin.write((a + "\n").encode()); p.stdin.flush()
+    except BrokenPipeError:
+        pass
+
+def show(text):
+    sys.stdout.write(text); sys.stdout.flush()
+    log.write(text.encode()); log.flush()
+
+while True:
+    ready, _, _ = select.select([fd], [], [], 0.3)
+    if ready:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        text = dec.decode(chunk)
+        show(text)
+        transcript += text; window += text
+        continue
+    # quiet for a moment: answer only when the output ends in one of the tooling's prompts,
+    # so nothing is ever typed ahead into a later question
+    if not window or not PROMPT_END.search(window):
+        continue
+    prompt = window[-2000:]
+    if refused:
+        a = "no"
+    else:
+        a, reason = decide(prompt)
+        if reason:
+            refused = reason
+    show(f"{a}   [answered by propose-filecoin-deal.sh{': ' + refused if refused else ''}]\n")
+    answer(a)
+    window = ""
+
+rc = p.wait()
+if refused:
+    show(f"\nREFUSED: {refused}\n")
+    sys.exit(rc or 3)
+sys.exit(rc)
+PY
+}
+
 # Parses the first JSON document in the tooling's output into `d`, then runs
 # the given python code against it.
 pyjson() {
@@ -932,9 +1060,11 @@ run_fund() {
 # Repair — re-onboard a failed copy from another SP's healthy copy, with the
 # tooling's `client repair`. Only for PUBLIC deals paid in USDFC.
 #
-# `client repair` asks some questions whose safe answer is "no", and this
-# script answers every tooling prompt "yes". So everything those questions
-# guard is checked here first, and refused unless it is provably safe:
+# `client repair` asks some questions whose safe answer is "no". The dry runs
+# answer every prompt "yes" (nothing is sent); the real run answers only the
+# deal's routine steps "yes" and anything unrecognised "no" (see
+# cli_repair_guarded). Everything those questions guard is also checked here
+# first, and refused unless it is provably safe:
 #   - unmarked pending deals of the same dataset (proceed only if they are
 #     this skill's own ordinary copies: same manifest URL, no marker),
 #   - continuing an unmarked deal as the repair (--repair-deal: never used),
@@ -942,7 +1072,10 @@ run_fund() {
 #     the cost (--allow-unverified-history / --allow-repeat-deposit: never
 #     used; the tooling refuses, and the client takes it to the operator).
 # The retrieval deposit is non-refundable, so execute pins the source the
-# client approved and stops if its quote rose above the approved amount.
+# client approved and stops if its quote rose above the approved amount:
+# once in a dry run before anything is sent, then again at the tooling's own
+# proposal and deposit questions (cli_repair_guarded), since the tooling
+# re-quotes the source at each of those steps.
 # ---------------------------------------------------------------------------
 
 parse_repair_flags() {
@@ -1205,9 +1338,20 @@ run_repair_execute() {
   echo "    current quote: $cost USDFC (approved up to $MAX_RETRIEVAL)"
 
   echo "==> client repair $REPAIR_OF (propose, wait for acceptance, retrieval deposit, init-deal, submit-ddo, deposit-for-deals)"
+  echo "    (the proposal and the retrieval deposit are only confirmed if the tooling's own quote at that moment"
+  echo "     is from $REPAIR_SOURCE_URL and at most $MAX_RETRIEVAL USDFC)"
   repair_cli_args
-  cli_yes_logged client repair "${REPAIR_ARGS[@]}" \
-    || die "client repair failed (see output above). It is resumable: fix the cause and re-run the same repair-execute command. If it refused because earlier deposits can't be checked or already cover the cost, do not override that; take it to the market operator."
+  mkdir -p "$LOG_DIR"
+  local log rc=0
+  log="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-client-repair.log"
+  echo "    (full output also saved to ${log#"$SCRIPT_DIR"/})"
+  cli_repair_guarded "$MAX_RETRIEVAL" "$REPAIR_SOURCE_URL" "$log" -- client repair "${REPAIR_ARGS[@]}" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if grep -q '^REFUSED: ' "$log"; then
+      die "stopped before the step above: $(sed -n 's/^REFUSED: //p' "$log" | tail -1). Nothing past that question was sent. If a repair deal was already proposed, it stays on-chain and is reused: run repair-quote again for a fresh quote and approval, then repair-execute with the new cap; it continues that deal without proposing twice."
+    fi
+    die "client repair failed (see output above). It is resumable: fix the cause and re-run the same repair-execute command. If it refused because earlier deposits can't be checked or already cover the cost, do not override that; take it to the market operator."
+  fi
 
   echo
   echo "Track it with ./propose-filecoin-deal.sh status --manifest-url <the dataset's manifest URL>; the repair deal is listed"
